@@ -24,7 +24,7 @@ public struct ContentView: View {
 
                     Spacer()
 
-                    if let statusBanner {
+                    if hasStatusBanner {
                         statusBanner
                             .padding(.horizontal, 16)
                             .padding(.bottom, 14)
@@ -286,6 +286,13 @@ public struct ContentView: View {
     }
 
     // MARK: - Banners & Blackout Overlay
+
+    private var hasStatusBanner: Bool {
+        if case .permissionDenied = viewModel.captureStatus {
+            return true
+        }
+        return viewModel.lastErrorMessage != nil
+    }
 
     private var statusBanner: some View {
         Group {
