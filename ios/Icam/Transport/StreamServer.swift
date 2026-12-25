@@ -1,0 +1,506 @@
+import Foundation
+import Network
+import Darwin
+
+public enum ServerConnectionState: Equatable, Sendable {
+    case stopped
+    case waiting(port: UInt16)
+    case connected(endpoint: String)
+    case failed(String)
+}
+
+public struct ServerTelemetry: Equatable, Sendable {
+    public var fps: Double
+    public var bitrateBps: Int
+    public var sentVideoFrames: UInt64
+    public var sentAudioPackets: UInt64
+    public var droppedFrames: UInt64
+
+    public init(
+        fps: Double = 0,
+        bitrateBps: Int = 0,
+        sentVideoFrames: UInt64 = 0,
+        sentAudioPackets: UInt64 = 0,
+        droppedFrames: UInt64 = 0
+    ) {
+        self.fps = fps
+        self.bitrateBps = bitrateBps
+        self.sentVideoFrames = sentVideoFrames
+        self.sentAudioPackets = sentAudioPackets
+        self.droppedFrames = droppedFrames
+    }
+}
+
+/// TCP server listening on port `54321` with Bonjour `_icam._tcp` advertisement.
+/// Supports both Wi-Fi LAN clients and USB `usbmuxd` tunnels connecting directly to port 54321.
+public final class StreamServer: @unchecked Sendable {
+    public static let defaultPort: UInt16 = 54321
+    public static let bonjourServiceType = "_icam._tcp"
+    private static let maxPendingBytes = 2 * 1024 * 1024
+    private static let hardDropPendingBytes = 6 * 1024 * 1024
+
+    public let port: UInt16
+
+    private let queue = DispatchQueue(label: "dev.trihieuvo.icam.transport", qos: .userInteractive)
+    private var listener: NWListener?
+    private var activeConnection: NWConnection?
+    private var receiveBuffer = Data()
+    private var sequence: UInt32 = 0
+    private var pendingSendBytes = 0
+    private var waitingForKeyframe = false
+    private var lastKeyframeRequestTime: CFAbsoluteTime = 0
+
+    private var heartbeatTimer: DispatchSourceTimer?
+    private var statsTimer: DispatchSourceTimer?
+    private var windowStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var windowBytesSent: Int = 0
+    private var windowFramesSent: Int = 0
+    private var totalVideoFrames: UInt64 = 0
+    private var totalAudioPackets: UInt64 = 0
+    private var totalDroppedFrames: UInt64 = 0
+
+    public var helloProvider: (@Sendable () -> HelloPayload)?
+    public var onControlMessage: (@Sendable (ControlMessage) -> Void)?
+    public var onStateChange: (@Sendable (ServerConnectionState) -> Void)?
+    public var onTelemetry: (@Sendable (ServerTelemetry) -> Void)?
+    public var onKeyframeNeeded: (@Sendable () -> Void)?
+
+    public init(port: UInt16 = StreamServer.defaultPort) {
+        self.port = port
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func start(serviceName: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopLocked()
+
+            guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
+                self.onStateChange?(.failed("Cổng mạng không hợp lệ: \(self.port)"))
+                return
+            }
+
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            tcpOptions.enableKeepalive = true
+            tcpOptions.keepaliveIdle = 5
+            tcpOptions.keepaliveInterval = 2
+            tcpOptions.keepaliveCount = 3
+
+            let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+            parameters.allowLocalEndpointReuse = true
+            parameters.includePeerToPeer = true
+
+            do {
+                let listener = try NWListener(using: parameters, on: nwPort)
+                listener.service = NWListener.Service(name: serviceName, type: Self.bonjourServiceType)
+
+                listener.stateUpdateHandler = { [weak self] state in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        if self.activeConnection == nil {
+                            self.onStateChange?(.waiting(port: self.port))
+                        }
+                    case .failed(let error):
+                        self.onStateChange?(.failed("Lỗi server TCP: \(error.localizedDescription)"))
+                    case .cancelled:
+                        self.onStateChange?(.stopped)
+                    default:
+                        break
+                    }
+                }
+
+                listener.newConnectionHandler = { [weak self] connection in
+                    self?.handleNewConnectionLocked(connection)
+                }
+
+                listener.start(queue: self.queue)
+                self.listener = listener
+                self.startStatsTimerLocked()
+                self.onStateChange?(.waiting(port: self.port))
+            } catch {
+                self.onStateChange?(.failed("Không thể mở cổng \(self.port): \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    public func stop() {
+        queue.sync {
+            stopLocked()
+        }
+    }
+
+    public func sendVideoFrame(_ frame: EncodedVideoFrame) {
+        queue.async { [weak self] in
+            guard let self, self.activeConnection != nil else { return }
+
+            if !frame.isKeyframe {
+                if self.waitingForKeyframe || self.pendingSendBytes > Self.maxPendingBytes {
+                    self.totalDroppedFrames += 1
+                    self.waitingForKeyframe = true
+                    self.triggerKeyframeRequestLocked()
+                    return
+                }
+            } else {
+                if self.pendingSendBytes > Self.hardDropPendingBytes {
+                    self.totalDroppedFrames += 1
+                    self.waitingForKeyframe = true
+                    return
+                }
+                self.waitingForKeyframe = false
+            }
+
+            var flags: UInt8 = 0
+            if frame.isKeyframe { flags |= PacketHeader.flagKeyframe }
+            if frame.hasConfig { flags |= PacketHeader.flagConfig }
+
+            self.sendPacketLocked(
+                kind: .video,
+                codec: .h264AnnexB,
+                flags: flags,
+                ptsUs: frame.ptsUs,
+                payload: frame.data,
+                countsAsVideoFrame: true
+            )
+        }
+    }
+
+    public func sendAudioChunk(_ pcmData: Data, ptsUs: UInt64) {
+        queue.async { [weak self] in
+            guard let self, self.activeConnection != nil else { return }
+            guard self.pendingSendBytes <= Self.hardDropPendingBytes else { return }
+
+            self.sendPacketLocked(
+                kind: .audio,
+                codec: .pcmS16Le,
+                flags: 0,
+                ptsUs: ptsUs,
+                payload: pcmData,
+                countsAsAudioPacket: true
+            )
+        }
+    }
+
+    public func sendControl(_ message: ControlMessage) {
+        queue.async { [weak self] in
+            guard let self, self.activeConnection != nil else { return }
+            self.sendControlLocked(message)
+        }
+    }
+
+    /// Returns the active Wi-Fi LAN IPv4 address (`en0`), if available.
+    public static func currentWiFiIPv4() -> String? {
+        var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPointer) == 0, let firstAddr = ifaddrPointer else {
+            return nil
+        }
+        defer { freeifaddrs(ifaddrPointer) }
+
+        var fallbackIP: String?
+        var current: UnsafeMutablePointer<ifaddrs>? = firstAddr
+
+        while let interface = current?.pointee {
+            defer { current = interface.ifa_next }
+
+            let flags = Int32(truncatingIfNeeded: interface.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let addr = interface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            let name = String(cString: interface.ifa_name)
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostname,
+                socklen_t(hostname.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard result == 0 else { continue }
+            let ip = String(cString: hostname)
+            guard !ip.isEmpty, ip != "127.0.0.1" else { continue }
+
+            if name == "en0" {
+                return ip
+            }
+            if fallbackIP == nil && !name.hasPrefix("pdp_ip") && !name.hasPrefix("utun") {
+                fallbackIP = ip
+            }
+        }
+
+        return fallbackIP
+    }
+
+    private func handleNewConnectionLocked(_ connection: NWConnection) {
+        if let existing = activeConnection {
+            existing.cancel()
+            activeConnection = nil
+        }
+
+        receiveBuffer.removeAll(keepingCapacity: true)
+        pendingSendBytes = 0
+        waitingForKeyframe = true
+        sequence = 0
+        activeConnection = connection
+
+        let endpointDescription = Self.describeEndpoint(connection.endpoint)
+
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection else { return }
+            guard self.activeConnection === connection else { return }
+
+            switch state {
+            case .ready:
+                self.onStateChange?(.connected(endpoint: endpointDescription))
+                if let hello = self.helloProvider?() {
+                    self.sendControlLocked(.hello(hello))
+                }
+                self.triggerKeyframeRequestLocked(force: true)
+                self.startHeartbeatTimerLocked()
+                self.receiveNextLocked(on: connection)
+            case .failed, .cancelled:
+                self.cleanupConnectionLocked(connection)
+            default:
+                break
+            }
+        }
+
+        connection.start(queue: queue)
+    }
+
+    private func cleanupConnectionLocked(_ connection: NWConnection) {
+        guard activeConnection === connection else { return }
+        activeConnection = nil
+        receiveBuffer.removeAll(keepingCapacity: true)
+        pendingSendBytes = 0
+        waitingForKeyframe = false
+        stopHeartbeatTimerLocked()
+
+        if listener != nil {
+            onStateChange?(.waiting(port: port))
+        } else {
+            onStateChange?(.stopped)
+        }
+    }
+
+    private func receiveNextLocked(on connection: NWConnection) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak connection] content, _, isComplete, error in
+            guard let self, let connection, self.activeConnection === connection else { return }
+
+            if let content, !content.isEmpty {
+                self.receiveBuffer.append(content)
+                self.parseReceiveBufferLocked(on: connection)
+            }
+
+            if isComplete || error != nil {
+                connection.cancel()
+                self.cleanupConnectionLocked(connection)
+                return
+            }
+
+            self.receiveNextLocked(on: connection)
+        }
+    }
+
+    private func parseReceiveBufferLocked(on connection: NWConnection) {
+        while receiveBuffer.count >= PacketHeader.headerSize {
+            let headerData = receiveBuffer.prefix(PacketHeader.headerSize)
+            let header: PacketHeader
+            do {
+                header = try PacketHeader.decode(from: Data(headerData))
+            } catch {
+                // Invalid framing — drop connection to avoid desync loops.
+                connection.cancel()
+                cleanupConnectionLocked(connection)
+                return
+            }
+
+            let totalFrameLength = PacketHeader.headerSize + Int(header.payloadLen)
+            guard receiveBuffer.count >= totalFrameLength else {
+                // Wait for remaining TCP bytes.
+                break
+            }
+
+            let payloadStart = receiveBuffer.startIndex + PacketHeader.headerSize
+            let payloadEnd = receiveBuffer.startIndex + totalFrameLength
+            let payload = Data(receiveBuffer[payloadStart..<payloadEnd])
+            receiveBuffer.removeFirst(totalFrameLength)
+
+            switch header.kind {
+            case .control:
+                if header.codec == .jsonUtf8,
+                   let message = try? ControlMessage.decodeJSON(from: payload) {
+                    onControlMessage?(message)
+                }
+            case .heartbeat:
+                // Echo back heartbeat so client can measure RTT if desired.
+                sendPacketLocked(
+                    kind: .heartbeat,
+                    codec: .none,
+                    flags: 0,
+                    ptsUs: header.ptsUs,
+                    payload: Data()
+                )
+            default:
+                break
+            }
+        }
+    }
+
+    private func sendControlLocked(_ message: ControlMessage) {
+        guard let payload = try? message.encodeJSON() else { return }
+        sendPacketLocked(
+            kind: .control,
+            codec: .jsonUtf8,
+            flags: 0,
+            ptsUs: 0,
+            payload: payload
+        )
+    }
+
+    private func sendPacketLocked(
+        kind: StreamKind,
+        codec: Codec,
+        flags: UInt8,
+        ptsUs: UInt64,
+        payload: Data,
+        countsAsVideoFrame: Bool = false,
+        countsAsAudioPacket: Bool = false
+    ) {
+        guard let connection = activeConnection else { return }
+
+        let currentSeq = sequence
+        sequence &+= 1
+
+        let header = PacketHeader(
+            kind: kind,
+            codec: codec,
+            flags: flags,
+            sequence: currentSeq,
+            ptsUs: ptsUs,
+            payloadLen: UInt32(payload.count)
+        )
+
+        guard let headerBytes = try? header.encode() else { return }
+
+        var packet = Data(capacity: headerBytes.count + payload.count)
+        packet.append(headerBytes)
+        if !payload.isEmpty {
+            packet.append(payload)
+        }
+
+        let packetLength = packet.count
+        pendingSendBytes += packetLength
+        windowBytesSent += packetLength
+        if countsAsVideoFrame {
+            windowFramesSent += 1
+            totalVideoFrames += 1
+        }
+        if countsAsAudioPacket {
+            totalAudioPackets += 1
+        }
+
+        connection.send(content: packet, completion: .contentProcessed { [weak self, weak connection] error in
+            guard let self, let connection else { return }
+            guard self.activeConnection === connection else { return }
+            self.pendingSendBytes = max(0, self.pendingSendBytes - packetLength)
+            if error != nil {
+                connection.cancel()
+                self.cleanupConnectionLocked(connection)
+            }
+        })
+    }
+
+    private func triggerKeyframeRequestLocked(force: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if force || (now - lastKeyframeRequestTime) >= 0.4 {
+            lastKeyframeRequestTime = now
+            onKeyframeNeeded?()
+        }
+    }
+
+    private func startHeartbeatTimerLocked() {
+        stopHeartbeatTimerLocked()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.activeConnection != nil else { return }
+            let ptsUs = UInt64(max(0, CFAbsoluteTimeGetCurrent() * 1_000_000))
+            self.sendPacketLocked(kind: .heartbeat, codec: .none, flags: 0, ptsUs: ptsUs, payload: Data())
+        }
+        timer.resume()
+        heartbeatTimer = timer
+    }
+
+    private func stopHeartbeatTimerLocked() {
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+    }
+
+    private func startStatsTimerLocked() {
+        statsTimer?.cancel()
+        windowStartTime = CFAbsoluteTimeGetCurrent()
+        windowBytesSent = 0
+        windowFramesSent = 0
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = max(0.001, now - self.windowStartTime)
+            let fps = Double(self.windowFramesSent) / elapsed
+            let bitrateBps = Int((Double(self.windowBytesSent) * 8.0) / elapsed)
+
+            self.windowStartTime = now
+            self.windowBytesSent = 0
+            self.windowFramesSent = 0
+
+            let telemetry = ServerTelemetry(
+                fps: fps,
+                bitrateBps: bitrateBps,
+                sentVideoFrames: self.totalVideoFrames,
+                sentAudioPackets: self.totalAudioPackets,
+                droppedFrames: self.totalDroppedFrames
+            )
+            self.onTelemetry?(telemetry)
+        }
+        timer.resume()
+        statsTimer = timer
+    }
+
+    private func stopLocked() {
+        stopHeartbeatTimerLocked()
+        statsTimer?.cancel()
+        statsTimer = nil
+
+        if let connection = activeConnection {
+            connection.cancel()
+            activeConnection = nil
+        }
+        if let listener {
+            listener.cancel()
+            self.listener = nil
+        }
+        receiveBuffer.removeAll()
+        pendingSendBytes = 0
+        waitingForKeyframe = false
+        onStateChange?(.stopped)
+    }
+
+    private static func describeEndpoint(_ endpoint: NWEndpoint) -> String {
+        switch endpoint {
+        case .hostPort(let host, _):
+            return "\(host)"
+        case .service(let name, _, _, _):
+            return name
+        default:
+            return endpoint.debugDescription
+        }
+    }
+}
