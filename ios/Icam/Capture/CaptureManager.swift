@@ -501,12 +501,7 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
 
         clockLock.lock()
         if !baseClockTime.isValid {
-            if let syncClock = session.synchronizationClock {
-                let clockNow = CMClockGetTime(syncClock)
-                baseClockTime = clockNow.isValid ? clockNow : rawPts
-            } else {
-                baseClockTime = rawPts
-            }
+            baseClockTime = rawPts
         }
         let origin = baseClockTime
         clockLock.unlock()

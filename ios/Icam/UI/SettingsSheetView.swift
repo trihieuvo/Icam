@@ -97,17 +97,21 @@ public struct SettingsSheetView: View {
 
                 Section("Kết nối Wi-Fi & USB") {
                     LabeledContent("Wi-Fi LAN") {
-                        Text("\(viewModel.wifiIPAddress):\(viewModel.port)")
+                        Text(verbatim: "\(viewModel.wifiIPAddress):\(viewModel.portText)")
                             .monospacedDigit()
                             .textSelection(.enabled)
                     }
                     LabeledContent("Bonjour") {
-                        Text(StreamServer.bonjourServiceType)
-                            .monospaced()
-                            .foregroundStyle(.secondary)
+                        Text(
+                            verbatim: viewModel.isBonjourActive
+                                ? "\(StreamServer.bonjourServiceType) (Đang phát)"
+                                : "Tắt (dùng USB / nhập IP)"
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                     }
                     LabeledContent("Cáp USB") {
-                        Text("usbmuxd → port \(viewModel.port)")
+                        Text(verbatim: "usbmuxd → port \(viewModel.portText)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }

@@ -68,6 +68,20 @@ public final class StreamServer: @unchecked Sendable {
     public var onTelemetry: (@Sendable (ServerTelemetry) -> Void)?
     public var onKeyframeNeeded: (@Sendable () -> Void)?
     public var onNetworkIPChange: (@Sendable (String?) -> Void)?
+    public var onBonjourStateChange: (@Sendable (Bool) -> Void)?
+
+    public static func isBonjourOrLocalNetworkError(_ error: NWError) -> Bool {
+        switch error {
+        case .dns(let dnsError):
+            // Any non-zero DNSServiceErrorType (e.g. -65555 NoAuth, -65570 PolicyDenied)
+            // originates from Bonjour service registration, not from the raw TCP socket.
+            return dnsError != 0
+        case .posix(let code):
+            return code == .EPERM || code == .EACCES
+        default:
+            return false
+        }
+    }
 
     public init(port: UInt16 = StreamServer.defaultPort) {
         self.port = port
@@ -109,54 +123,82 @@ public final class StreamServer: @unchecked Sendable {
     public func start(serviceName: String) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.stopLocked()
+            self.stopLocked(notifyStopped: false)
+            self.startListenerLocked(serviceName: serviceName, enableBonjour: true)
+        }
+    }
 
-            guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
-                self.onStateChange?(.failed("Cổng mạng không hợp lệ: \(self.port)"))
-                return
+    private func startListenerLocked(serviceName: String, enableBonjour: Bool) {
+        if let existingListener = listener {
+            listener = nil
+            existingListener.cancel()
+        }
+
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            onBonjourStateChange?(false)
+            onStateChange?(.failed("Cổng mạng không hợp lệ: \(port)"))
+            return
+        }
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 5
+        tcpOptions.keepaliveInterval = 2
+        tcpOptions.keepaliveCount = 3
+
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        parameters.allowLocalEndpointReuse = true
+        parameters.includePeerToPeer = false
+
+        do {
+            let listener = try NWListener(using: parameters, on: nwPort)
+            if enableBonjour {
+                listener.service = NWListener.Service(name: serviceName, type: Self.bonjourServiceType)
             }
 
-            let tcpOptions = NWProtocolTCP.Options()
-            tcpOptions.noDelay = true
-            tcpOptions.enableKeepalive = true
-            tcpOptions.keepaliveIdle = 5
-            tcpOptions.keepaliveInterval = 2
-            tcpOptions.keepaliveCount = 3
-
-            let parameters = NWParameters(tls: nil, tcp: tcpOptions)
-            parameters.allowLocalEndpointReuse = true
-            parameters.includePeerToPeer = true
-
-            do {
-                let listener = try NWListener(using: parameters, on: nwPort)
-                listener.service = NWListener.Service(name: serviceName, type: Self.bonjourServiceType)
-
-                listener.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        if self.activeConnection == nil {
-                            self.onStateChange?(.waiting(port: self.port))
-                        }
-                    case .failed(let error):
-                        self.onStateChange?(.failed("Lỗi server TCP: \(error.localizedDescription)"))
-                    case .cancelled:
-                        self.onStateChange?(.stopped)
-                    default:
-                        break
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener else { return }
+                switch state {
+                case .ready:
+                    self.onBonjourStateChange?(enableBonjour)
+                    if self.activeConnection == nil {
+                        self.onStateChange?(.waiting(port: self.port))
                     }
+                case .waiting(let error):
+                    if enableBonjour && Self.isBonjourOrLocalNetworkError(error) {
+                        self.startListenerLocked(serviceName: serviceName, enableBonjour: false)
+                    }
+                case .failed(let error):
+                    if enableBonjour && Self.isBonjourOrLocalNetworkError(error) {
+                        self.startListenerLocked(serviceName: serviceName, enableBonjour: false)
+                    } else {
+                        self.onBonjourStateChange?(false)
+                        self.onStateChange?(.failed("Lỗi server TCP: \(error.localizedDescription)"))
+                    }
+                case .cancelled:
+                    self.onBonjourStateChange?(false)
+                    self.onStateChange?(.stopped)
+                default:
+                    break
                 }
+            }
 
-                listener.newConnectionHandler = { [weak self] connection in
-                    self?.handleNewConnectionLocked(connection)
-                }
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.handleNewConnectionLocked(connection)
+            }
 
-                listener.start(queue: self.queue)
-                self.listener = listener
-                self.startStatsTimerLocked()
-                self.onStateChange?(.waiting(port: self.port))
-            } catch {
-                self.onStateChange?(.failed("Không thể mở cổng \(self.port): \(error.localizedDescription)"))
+            self.listener = listener
+            listener.start(queue: queue)
+            startStatsTimerLocked()
+            onBonjourStateChange?(enableBonjour)
+            onStateChange?(.waiting(port: port))
+        } catch {
+            if enableBonjour {
+                startListenerLocked(serviceName: serviceName, enableBonjour: false)
+            } else {
+                onBonjourStateChange?(false)
+                onStateChange?(.failed("Không thể mở cổng \(port): \(error.localizedDescription)"))
             }
         }
     }
@@ -496,23 +538,26 @@ public final class StreamServer: @unchecked Sendable {
         statsTimer = timer
     }
 
-    private func stopLocked() {
+    private func stopLocked(notifyStopped: Bool = true) {
         stopHeartbeatTimerLocked()
         statsTimer?.cancel()
         statsTimer = nil
 
         if let connection = activeConnection {
-            connection.cancel()
             activeConnection = nil
+            connection.cancel()
         }
-        if let listener {
-            listener.cancel()
-            self.listener = nil
+        if let existingListener = listener {
+            listener = nil
+            existingListener.cancel()
         }
         frameDecoder.reset()
         pendingSendBytes = 0
         waitingForKeyframe = false
-        onStateChange?(.stopped)
+        onBonjourStateChange?(false)
+        if notifyStopped {
+            onStateChange?(.stopped)
+        }
     }
 
     private static func describeEndpoint(_ endpoint: NWEndpoint) -> String {

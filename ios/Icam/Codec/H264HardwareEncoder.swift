@@ -17,9 +17,18 @@ public struct EncodedVideoFrame: Sendable {
     }
 }
 
-public enum H264EncoderError: Error {
+public enum H264EncoderError: Error, LocalizedError, Equatable {
     case sessionCreationFailed(OSStatus)
     case encodingFailed(OSStatus)
+
+    public var errorDescription: String? {
+        switch self {
+        case .sessionCreationFailed(let status):
+            return "Không thể tạo phiên mã hoá H.264 (OSStatus \(status))."
+        case .encodingFailed(let status):
+            return "Mã hoá khung hình H.264 thất bại (OSStatus \(status))."
+        }
+    }
 }
 
 /// Low-latency hardware H.264 encoder backed by `VTCompressionSession`.
@@ -29,12 +38,16 @@ public final class H264HardwareEncoder: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "dev.trihieuvo.icam.encoder", qos: .userInteractive)
     private var session: VTCompressionSession?
+    private var isActive = false
+    private var needsSessionReset = false
     private var currentWidth: Int32 = 1920
     private var currentHeight: Int32 = 1080
     private var currentFps: Int32 = 30
     private var currentBitrateBps: Int = 6_000_000
     private var forceNextKeyframe = true
     private var keyframeIntervalSeconds: Double = 1.5
+    private var lastEncodedPtsUs: UInt64?
+    private var lastErrorReportTime: CFAbsoluteTime = 0
 
     public var onEncodedFrame: FrameHandler?
     public var onError: (@Sendable (Error) -> Void)?
@@ -45,15 +58,25 @@ public final class H264HardwareEncoder: @unchecked Sendable {
         stop()
     }
 
+    public static func nextMonotonicPtsUs(candidate: UInt64, last: UInt64?) -> UInt64 {
+        guard let last else { return candidate }
+        if candidate <= last {
+            return last &+ 1
+        }
+        return candidate
+    }
+
     public func configure(width: Int32, height: Int32, fps: Int32, bitrateBps: Int) {
         queue.sync {
             let needsRebuild = session == nil
+                || needsSessionReset
                 || currentWidth != width
                 || currentHeight != height
                 || currentFps != fps
 
-            currentWidth = width
-            currentHeight = height
+            isActive = true
+            currentWidth = max(16, width)
+            currentHeight = max(16, height)
             currentFps = max(1, fps)
             currentBitrateBps = max(500_000, bitrateBps)
 
@@ -62,7 +85,7 @@ public final class H264HardwareEncoder: @unchecked Sendable {
                 do {
                     try createSessionLocked()
                 } catch {
-                    onError?(error)
+                    reportErrorLocked(error)
                 }
             } else {
                 applyRateControlLocked()
@@ -96,25 +119,29 @@ public final class H264HardwareEncoder: @unchecked Sendable {
     public func encode(pixelBuffer: CVPixelBuffer, ptsUs: UInt64, duration: CMTime = .invalid) {
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
+        guard width > 0, height > 0 else { return }
 
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.isActive else { return }
 
-            if self.session == nil || self.currentWidth != width || self.currentHeight != height {
+            if self.session == nil
+                || self.needsSessionReset
+                || self.currentWidth != width
+                || self.currentHeight != height {
                 self.currentWidth = width
                 self.currentHeight = height
                 self.invalidateLocked()
                 do {
                     try self.createSessionLocked()
                 } catch {
-                    self.onError?(error)
+                    self.reportErrorLocked(error)
                     return
                 }
             }
 
-            guard let session = self.session else { return }
+            let effectivePtsUs = Self.nextMonotonicPtsUs(candidate: ptsUs, last: self.lastEncodedPtsUs)
+            self.lastEncodedPtsUs = effectivePtsUs
 
-            let pts = CMTime(value: Int64(ptsUs), timescale: 1_000_000)
             let frameDuration: CMTime
             if duration.isValid && duration.isNumeric && duration.seconds > 0 {
                 frameDuration = duration
@@ -122,34 +149,80 @@ public final class H264HardwareEncoder: @unchecked Sendable {
                 frameDuration = CMTime(value: 1, timescale: self.currentFps)
             }
 
-            var frameProperties: CFDictionary?
-            if self.forceNextKeyframe {
-                self.forceNextKeyframe = false
-                frameProperties = [
-                    kVTEncodeFrameOptionKey_ForceKeyFrame: true,
-                ] as CFDictionary
-            }
-
-            var infoFlags = VTEncodeInfoFlags()
-            let status = VTCompressionSessionEncodeFrame(
-                session,
-                imageBuffer: pixelBuffer,
-                presentationTimeStamp: pts,
+            let status = self.encodeFrameLocked(
+                pixelBuffer: pixelBuffer,
+                ptsUs: effectivePtsUs,
                 duration: frameDuration,
-                frameProperties: frameProperties,
-                sourceFrameRefcon: nil,
-                infoFlagsOut: &infoFlags
+                forceKeyframe: self.forceNextKeyframe
             )
+            self.forceNextKeyframe = false
 
             if status != noErr {
-                self.onError?(H264EncoderError.encodingFailed(status))
+                // Hardware VTCompressionSession can be invalidated across lens switches,
+                // permission prompts, or app transitions. Recreate once and retry seamlessly.
+                self.invalidateLocked()
+                do {
+                    try self.createSessionLocked()
+                    self.lastEncodedPtsUs = effectivePtsUs
+                    let retryStatus = self.encodeFrameLocked(
+                        pixelBuffer: pixelBuffer,
+                        ptsUs: effectivePtsUs,
+                        duration: frameDuration,
+                        forceKeyframe: true
+                    )
+                    self.forceNextKeyframe = false
+                    if retryStatus != noErr {
+                        self.needsSessionReset = true
+                        self.reportErrorLocked(H264EncoderError.encodingFailed(retryStatus))
+                    }
+                } catch {
+                    self.needsSessionReset = true
+                    self.reportErrorLocked(error)
+                }
             }
         }
     }
 
     public func stop() {
         queue.sync {
+            isActive = false
             invalidateLocked()
+        }
+    }
+
+    private func encodeFrameLocked(
+        pixelBuffer: CVPixelBuffer,
+        ptsUs: UInt64,
+        duration: CMTime,
+        forceKeyframe: Bool
+    ) -> OSStatus {
+        guard let session else { return kVTInvalidSessionErr }
+
+        let pts = CMTime(value: Int64(ptsUs), timescale: 1_000_000)
+        var frameProperties: CFDictionary?
+        if forceKeyframe {
+            frameProperties = [
+                kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any,
+            ] as CFDictionary
+        }
+
+        var infoFlags = VTEncodeInfoFlags()
+        return VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: duration,
+            frameProperties: frameProperties,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: &infoFlags
+        )
+    }
+
+    private func reportErrorLocked(_ error: Error) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if (now - lastErrorReportTime) >= 1.5 {
+            lastErrorReportTime = now
+            onError?(error)
         }
     }
 
@@ -182,14 +255,17 @@ public final class H264HardwareEncoder: @unchecked Sendable {
 
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        if VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel) != noErr {
+            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+        }
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: currentFps))
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: maxKeyframeInterval))
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: keyframeIntervalSeconds))
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
 
         session = created
+        needsSessionReset = false
+        lastEncodedPtsUs = nil
         applyRateControlLocked()
         forceNextKeyframe = true
         VTCompressionSessionPrepareToEncodeFrames(created)
@@ -200,11 +276,13 @@ public final class H264HardwareEncoder: @unchecked Sendable {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: currentBitrateBps))
 
         let maxBytesPerSecond = max(125_000, Int(Double(currentBitrateBps) / 8.0 * 1.5))
-        let dataRateLimits = [NSNumber(value: maxBytesPerSecond), NSNumber(value: 1)] as CFArray
+        let dataRateLimits = [NSNumber(value: Double(maxBytesPerSecond)), NSNumber(value: 1.0)] as CFArray
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits)
     }
 
     private func invalidateLocked() {
+        lastEncodedPtsUs = nil
+        needsSessionReset = false
         guard let existing = session else { return }
         session = nil
         VTCompressionSessionCompleteFrames(existing, untilPresentationTimeStamp: .invalid)
@@ -216,8 +294,13 @@ public final class H264HardwareEncoder: @unchecked Sendable {
         infoFlags: VTEncodeInfoFlags,
         sampleBuffer: CMSampleBuffer?
     ) {
-        guard status == noErr,
-              !infoFlags.contains(.frameDropped),
+        if status != noErr {
+            queue.async { [weak self] in
+                self?.needsSessionReset = true
+            }
+            return
+        }
+        guard !infoFlags.contains(.frameDropped),
               let sampleBuffer,
               CMSampleBufferDataIsReady(sampleBuffer),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer),

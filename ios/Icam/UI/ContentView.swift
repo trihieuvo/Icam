@@ -32,7 +32,7 @@ public struct ContentView: View {
                     }
 
                     bottomControlDock
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .padding(.bottom, 14)
                 }
                 .transition(.opacity)
@@ -102,9 +102,9 @@ public struct ContentView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(viewModel.didCopyAddress ? .green : .cyan)
                             Text(
-                                viewModel.didCopyAddress
+                                verbatim: viewModel.didCopyAddress
                                     ? "Đã chép"
-                                    : "\(viewModel.wifiIPAddress):\(viewModel.port)"
+                                    : "\(viewModel.wifiIPAddress):\(viewModel.portText)"
                             )
                             .font(.caption.weight(.medium))
                             .monospacedDigit()
@@ -131,7 +131,7 @@ public struct ContentView: View {
                         Image(systemName: "cable.connector")
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.8))
-                        Text("USB :\(viewModel.port)")
+                        Text(verbatim: "USB :\(viewModel.portText)")
                             .font(.caption2.weight(.medium))
                             .monospacedDigit()
                             .lineLimit(1)
@@ -274,7 +274,7 @@ public struct ContentView: View {
                 }
 
                 // Primary control bar
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     // RAW 48kHz Mic toggle with live level meter
                     Button {
                         triggerHaptic(.light)
@@ -288,10 +288,12 @@ public struct ContentView: View {
                             }
                             Text(viewModel.audioMode == .raw ? "48k" : "VC")
                                 .font(.caption2.weight(.bold))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(viewModel.audioEnabled ? .white : .white.opacity(0.55))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
                     }
                     .accessibilityLabel("Bật tắt Micro")
                     .icamGlassTintedCapsule(
@@ -318,33 +320,39 @@ public struct ContentView: View {
                             Text(viewModel.activePreset.displayName)
                                 .font(.caption.weight(.bold))
                                 .monospacedDigit()
+                                .lineLimit(1)
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.75))
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
                     }
                     .icamGlassCapsule(interactive: true)
 
-                    Spacer(minLength: 2)
+                    Spacer(minLength: 0)
 
                     // Start / Stop Server button
                     Button {
                         triggerHaptic(.medium)
                         viewModel.toggleServer()
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: viewModel.isServerRunning ? "stop.fill" : "play.fill")
                                 .font(.caption.weight(.bold))
                             Text(viewModel.isServerRunning ? "Dừng" : "Phát")
                                 .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .tint(viewModel.isServerRunning ? .red : .blue)
                     .icamGlassButtonStyle(prominent: true)
 
@@ -356,12 +364,12 @@ public struct ContentView: View {
                         Image(systemName: "slider.horizontal.3")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 38, height: 38)
                     }
                     .accessibilityLabel("Mở cài đặt")
                     .icamGlassCapsule(interactive: true)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 8)
                 .icamGlassRect(cornerRadius: 28, interactive: false)
             }
@@ -402,7 +410,7 @@ public struct ContentView: View {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.white)
-                        .lineLimit(2)
+                        .lineLimit(4)
                     Spacer()
                     Button {
                         viewModel.lastErrorMessage = nil
@@ -516,7 +524,7 @@ private struct CameraPreviewBackdrop: View {
                     Text("Camera Preview (Simulator)")
                         .font(.headline)
                         .foregroundStyle(.white.opacity(0.65))
-                    Text("Giao thức v\(PacketHeader.protocolVersion) • Port \(viewModel.port)")
+                    Text(verbatim: "Giao thức v\(PacketHeader.protocolVersion) • Port \(viewModel.portText)")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.45))
                 }
