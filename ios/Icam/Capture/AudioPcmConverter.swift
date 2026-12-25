@@ -135,6 +135,31 @@ public final class AudioPcmConverter: @unchecked Sendable {
         return mono
     }
 
+    /// Computes normalized peak amplitude (`0.0 ... 1.0`) from signed 16-bit little-endian PCM bytes.
+    /// Any trailing odd byte is safely ignored.
+    public static func computePeakLevel(pcmS16Le: Data) -> Float {
+        let sampleCount = pcmS16Le.count / 2
+        guard sampleCount > 0 else { return 0.0 }
+
+        var maxMagnitude: Int32 = 0
+        pcmS16Le.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return
+            }
+            for index in 0..<sampleCount {
+                let low = UInt16(base[index * 2])
+                let high = UInt16(base[index * 2 + 1])
+                let sample = Int16(bitPattern: low | (high << 8))
+                let magnitude = abs(Int32(sample))
+                if magnitude > maxMagnitude {
+                    maxMagnitude = magnitude
+                }
+            }
+        }
+
+        return min(1.0, Float(maxMagnitude) / 32768.0)
+    }
+
     private static func encodeInt16SamplesToLittleEndianData(
         pointer: UnsafeMutablePointer<Int16>,
         count: Int

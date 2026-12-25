@@ -42,9 +42,12 @@ public final class StreamServer: @unchecked Sendable {
     public let port: UInt16
 
     private let queue = DispatchQueue(label: "dev.trihieuvo.icam.transport", qos: .userInteractive)
+    private let pathMonitorQueue = DispatchQueue(label: "dev.trihieuvo.icam.network.monitor", qos: .utility)
+    private var pathMonitor: NWPathMonitor?
+    private var lastObservedIP: String?
     private var listener: NWListener?
     private var activeConnection: NWConnection?
-    private var receiveBuffer = Data()
+    private var frameDecoder = FrameStreamDecoder()
     private var sequence: UInt32 = 0
     private var pendingSendBytes = 0
     private var waitingForKeyframe = false
@@ -64,13 +67,43 @@ public final class StreamServer: @unchecked Sendable {
     public var onStateChange: (@Sendable (ServerConnectionState) -> Void)?
     public var onTelemetry: (@Sendable (ServerTelemetry) -> Void)?
     public var onKeyframeNeeded: (@Sendable () -> Void)?
+    public var onNetworkIPChange: (@Sendable (String?) -> Void)?
 
     public init(port: UInt16 = StreamServer.defaultPort) {
         self.port = port
     }
 
     deinit {
+        pathMonitor?.cancel()
+        pathMonitor = nil
         stop()
+    }
+
+    public func startNetworkMonitor() {
+        pathMonitorQueue.async { [weak self] in
+            guard let self, self.pathMonitor == nil else { return }
+            let monitor = NWPathMonitor()
+            self.lastObservedIP = Self.currentWiFiIPv4()
+            monitor.pathUpdateHandler = { [weak self] _ in
+                guard let self else { return }
+                let ip = Self.currentWiFiIPv4()
+                if ip != self.lastObservedIP {
+                    self.lastObservedIP = ip
+                    self.onNetworkIPChange?(ip)
+                }
+            }
+            monitor.start(queue: self.pathMonitorQueue)
+            self.pathMonitor = monitor
+        }
+    }
+
+    public func stopNetworkMonitor() {
+        pathMonitorQueue.async { [weak self] in
+            guard let self else { return }
+            self.pathMonitor?.cancel()
+            self.pathMonitor = nil
+            self.lastObservedIP = nil
+        }
     }
 
     public func start(serviceName: String) {
@@ -242,7 +275,7 @@ public final class StreamServer: @unchecked Sendable {
             activeConnection = nil
         }
 
-        receiveBuffer.removeAll(keepingCapacity: true)
+        frameDecoder.reset()
         pendingSendBytes = 0
         waitingForKeyframe = true
         sequence = 0
@@ -276,7 +309,7 @@ public final class StreamServer: @unchecked Sendable {
     private func cleanupConnectionLocked(_ connection: NWConnection) {
         guard activeConnection === connection else { return }
         activeConnection = nil
-        receiveBuffer.removeAll(keepingCapacity: true)
+        frameDecoder.reset()
         pendingSendBytes = 0
         waitingForKeyframe = false
         stopHeartbeatTimerLocked()
@@ -293,9 +326,10 @@ public final class StreamServer: @unchecked Sendable {
             guard let self, let connection, self.activeConnection === connection else { return }
 
             if let content, !content.isEmpty {
-                self.receiveBuffer.append(content)
-                self.parseReceiveBufferLocked(on: connection)
+                self.parseReceivedDataLocked(content, on: connection)
             }
+
+            guard self.activeConnection === connection else { return }
 
             if isComplete || error != nil {
                 connection.cancel()
@@ -307,34 +341,22 @@ public final class StreamServer: @unchecked Sendable {
         }
     }
 
-    private func parseReceiveBufferLocked(on connection: NWConnection) {
-        while receiveBuffer.count >= PacketHeader.headerSize {
-            let headerData = receiveBuffer.prefix(PacketHeader.headerSize)
-            let header: PacketHeader
-            do {
-                header = try PacketHeader.decode(from: Data(headerData))
-            } catch {
-                // Invalid framing — drop connection to avoid desync loops.
-                connection.cancel()
-                cleanupConnectionLocked(connection)
-                return
-            }
+    private func parseReceivedDataLocked(_ data: Data, on connection: NWConnection) {
+        let frames: [DecodedFrame]
+        do {
+            frames = try frameDecoder.append(data)
+        } catch {
+            // Invalid framing — drop connection to avoid desync loops.
+            connection.cancel()
+            cleanupConnectionLocked(connection)
+            return
+        }
 
-            let totalFrameLength = PacketHeader.headerSize + Int(header.payloadLen)
-            guard receiveBuffer.count >= totalFrameLength else {
-                // Wait for remaining TCP bytes.
-                break
-            }
-
-            let payloadStart = receiveBuffer.startIndex + PacketHeader.headerSize
-            let payloadEnd = receiveBuffer.startIndex + totalFrameLength
-            let payload = Data(receiveBuffer[payloadStart..<payloadEnd])
-            receiveBuffer.removeFirst(totalFrameLength)
-
-            switch header.kind {
+        for frame in frames {
+            switch frame.header.kind {
             case .control:
-                if header.codec == .jsonUtf8,
-                   let message = try? ControlMessage.decodeJSON(from: payload) {
+                if frame.header.codec == .jsonUtf8,
+                   let message = try? ControlMessage.decodeJSON(from: frame.payload) {
                     onControlMessage?(message)
                 }
             case .heartbeat:
@@ -343,7 +365,7 @@ public final class StreamServer: @unchecked Sendable {
                     kind: .heartbeat,
                     codec: .none,
                     flags: 0,
-                    ptsUs: header.ptsUs,
+                    ptsUs: frame.header.ptsUs,
                     payload: Data()
                 )
             default:
@@ -487,7 +509,7 @@ public final class StreamServer: @unchecked Sendable {
             listener.cancel()
             self.listener = nil
         }
-        receiveBuffer.removeAll()
+        frameDecoder.reset()
         pendingSendBytes = 0
         waitingForKeyframe = false
         onStateChange?(.stopped)

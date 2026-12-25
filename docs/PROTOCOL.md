@@ -41,7 +41,7 @@ Mọi gói `Control` chứa một object JSON UTF-8 có trường `"type"` và (
 | `set_audio` | PC → iOS | Tuỳ chọn: `enabled`, `mode` (`raw` / `voice_chat`) |
 | `set_dim_screen` | PC → iOS | `enabled` (`bool`) |
 | `request_keyframe` | PC → iOS | Không có trường `payload` |
-| `status` | iOS → PC | `active_lens`, `preset`, `fps`, `bitrate_bps`, `audio_enabled`, `audio_mode`, `dim_screen`, `focus_exposure_locked`, `orientation`, `dropped_frames` |
+| `status` | iOS → PC | `active_lens`, `preset`, `fps`, `bitrate_bps`, `audio_enabled`, `audio_mode`, `dim_screen`, `focus_exposure_locked`, `orientation`, `dropped_frames`, tuỳ chọn: `battery_percent` (`0..100`), `thermal_state` (`nominal` / `fair` / `serious` / `critical`) |
 
 ## 4. Vector kiểm thử chuẩn (Cross-language Test Vector)
 

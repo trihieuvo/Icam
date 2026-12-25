@@ -41,9 +41,14 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
     private var activeOrientation: StreamOrientation = .landscapeRight
     private var mirrorFrontCamera: Bool = false
     private var focusExposureLocked: Bool = false
+    private var currentZoomFactor: CGFloat = 1.0
+    private var lastAudioLevelReportTime: CFAbsoluteTime = 0
 
     public var onVideoFrame: VideoFrameHandler?
     public var onAudioChunk: AudioChunkHandler?
+    public var onAudioLevel: (@Sendable (Float) -> Void)?
+    public var onZoomFactorChange: (@Sendable (CGFloat) -> Void)?
+    public var onFocusExposureLockChange: (@Sendable (Bool) -> Void)?
     public var onStatusChange: (@Sendable (CaptureStatus) -> Void)?
     public var onAvailableLensesChange: (@Sendable ([CameraLens]) -> Void)?
 
@@ -123,12 +128,17 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.activeLens = lens
-            guard self.isSessionConfigured else { return }
+            self.currentZoomFactor = 1.0
+            guard self.isSessionConfigured else {
+                self.onZoomFactorChange?(1.0)
+                return
+            }
             self.session.beginConfiguration()
             self.configureVideoInputLocked(lens: lens)
             self.applyPresetAndFrameRateLocked(preset: self.activePreset)
             self.applyVideoConnectionSettingsLocked()
             self.session.commitConfiguration()
+            self.applyZoomFactorLocked(1.0, forceNotify: true)
             self.applyFocusExposureLockLocked()
         }
     }
@@ -142,6 +152,7 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
             self.applyPresetAndFrameRateLocked(preset: preset)
             self.applyVideoConnectionSettingsLocked()
             self.session.commitConfiguration()
+            self.applyZoomFactorLocked(self.currentZoomFactor, forceNotify: false)
             self.applyFocusExposureLockLocked()
         }
     }
@@ -198,6 +209,52 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
         }
     }
 
+    public func focusAndExpose(at devicePoint: CGPoint) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let wasLocked = self.focusExposureLocked
+            self.focusExposureLocked = false
+            if wasLocked {
+                self.onFocusExposureLockChange?(false)
+            }
+            guard let device = self.videoInput?.device else { return }
+            let clamped = CGPoint(
+                x: max(0.0, min(1.0, devicePoint.x)),
+                y: max(0.0, min(1.0, devicePoint.y))
+            )
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = clamped
+                }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                } else if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = clamped
+                }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                } else if device.isExposureModeSupported(.autoExpose) {
+                    device.exposureMode = .autoExpose
+                }
+                device.isSubjectAreaChangeMonitoringEnabled = true
+                device.unlockForConfiguration()
+            } catch {
+                // Non-fatal: device may reject configuration mid-transition.
+            }
+        }
+    }
+
+    public func setZoomFactor(_ factor: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.applyZoomFactorLocked(factor, forceNotify: false)
+        }
+    }
+
     public func resetTimeline() {
         resetBaseClock()
     }
@@ -246,6 +303,7 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
 
         session.commitConfiguration()
         isSessionConfigured = true
+        applyZoomFactorLocked(1.0, forceNotify: true)
         applyFocusExposureLockLocked()
         resetBaseClock()
 
@@ -361,6 +419,35 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
 
         if connection.isVideoStabilizationSupported {
             connection.preferredVideoStabilizationMode = .standard
+        }
+    }
+
+    private func applyZoomFactorLocked(_ requestedFactor: CGFloat, forceNotify: Bool) {
+        guard let device = videoInput?.device else {
+            currentZoomFactor = 1.0
+            if forceNotify {
+                onZoomFactorChange?(1.0)
+            }
+            return
+        }
+        let maxAllowed = max(1.0, min(device.activeFormat.videoMaxZoomFactor, 8.0))
+        let clamped = max(1.0, min(requestedFactor, maxAllowed))
+        let previous = currentZoomFactor
+        currentZoomFactor = clamped
+
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = clamped
+            device.unlockForConfiguration()
+            if forceNotify || abs(clamped - previous) > 0.005 || clamped == 1.0 || clamped == maxAllowed {
+                onZoomFactorChange?(clamped)
+            }
+        } catch {
+            let actual = device.videoZoomFactor
+            currentZoomFactor = actual
+            if forceNotify || abs(actual - previous) > 0.005 {
+                onZoomFactorChange?(actual)
+            }
         }
     }
 
@@ -510,6 +597,14 @@ extension CaptureManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
         } else if output === audioOutput {
             if let pcmData = audioConverter.convert(sampleBuffer: sampleBuffer), !pcmData.isEmpty {
                 onAudioChunk?(pcmData, ptsUs)
+                if let onAudioLevel {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if (now - lastAudioLevelReportTime) >= 0.1 {
+                        lastAudioLevelReportTime = now
+                        let peak = AudioPcmConverter.computePeakLevel(pcmS16Le: pcmData)
+                        onAudioLevel(peak)
+                    }
+                }
             }
         }
     }

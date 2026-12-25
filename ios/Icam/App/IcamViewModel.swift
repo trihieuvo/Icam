@@ -1,7 +1,18 @@
 import Foundation
 import AVFoundation
+import Combine
 import SwiftUI
 import UIKit
+
+public struct FocusIndicatorState: Equatable, Sendable {
+    public let id: UUID
+    public let point: CGPoint
+
+    public init(id: UUID = UUID(), point: CGPoint) {
+        self.id = id
+        self.point = point
+    }
+}
 
 private final class HelloSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -29,7 +40,11 @@ public final class IcamViewModel: ObservableObject {
     public let captureManager = CaptureManager()
     private let encoder = H264HardwareEncoder()
     private let server = StreamServer(port: StreamServer.defaultPort)
+    private let preferences: UserPreferences
     private let helloBox: HelloSnapshotBox
+    private var cancellables = Set<AnyCancellable>()
+    private var statusTimerTask: Task<Void, Never>?
+    private var focusFadeTask: Task<Void, Never>?
 
     @Published public var availableLenses: [CameraLens] = [.wide, .front]
     @Published public var activeLens: CameraLens = .wide
@@ -50,8 +65,21 @@ public final class IcamViewModel: ObservableObject {
     @Published public var isSettingsPresented: Bool = false
     @Published public var lastErrorMessage: String?
     @Published public var didCopyAddress: Bool = false
+    @Published public var zoomFactor: CGFloat = 1.0
+    @Published public var focusIndicator: FocusIndicatorState?
+    @Published public var audioPeakLevel: Float = 0.0
+    @Published public var batteryPercent: Int?
+    @Published public var thermalState: ProcessInfo.ThermalState = .nominal
 
     private var previousBrightness: CGFloat?
+
+    public var thermalStateName: String {
+        Self.thermalStateName(for: thermalState)
+    }
+
+    public var isThermalWarning: Bool {
+        thermalState == .serious || thermalState == .critical
+    }
 
     public var port: UInt16 { server.port }
     public var appVersion: String {
@@ -67,14 +95,30 @@ public final class IcamViewModel: ObservableObject {
         captureManager.session
     }
 
-    public init() {
+    public init(preferences: UserPreferences = UserPreferences()) {
+        self.preferences = preferences
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
         let discovered = CaptureManager.discoverAvailableLenses()
         let initialLenses = discovered.isEmpty ? [.wide, .front] : discovered
-        let initialLens: CameraLens = initialLenses.contains(.wide) ? .wide : initialLenses[0]
+        let savedLens = preferences.activeLens
+        let initialLens: CameraLens = initialLenses.contains(savedLens)
+            ? savedLens
+            : (initialLenses.contains(.wide) ? .wide : initialLenses[0])
+        let savedPreset = preferences.activePreset
+        let savedBitrate = preferences.bitrateBps
+        let savedAudioEnabled = preferences.audioEnabled
+        let savedAudioMode = preferences.audioMode
+        let savedOrientation = preferences.orientation
+        let savedMirrorFront = preferences.mirrorFrontCamera
 
         self.availableLenses = initialLenses
         self.activeLens = initialLens
+        self.activePreset = savedPreset
+        self.bitrateBps = savedBitrate
+        self.audioEnabled = savedAudioEnabled
+        self.audioMode = savedAudioMode
+        self.orientation = savedOrientation
+        self.mirrorFrontCamera = savedMirrorFront
         self.helloBox = HelloSnapshotBox(
             HelloPayload(
                 deviceName: UIDevice.current.name,
@@ -82,25 +126,34 @@ public final class IcamViewModel: ObservableObject {
                 appVersion: version,
                 availableLenses: initialLenses,
                 activeLens: initialLens,
-                preset: .p1080_30,
-                bitrateBps: VideoPreset.p1080_30.defaultBitrateBps,
-                audioEnabled: true,
-                audioMode: .raw,
+                preset: savedPreset,
+                bitrateBps: savedBitrate,
+                audioEnabled: savedAudioEnabled,
+                audioMode: savedAudioMode,
                 audioSampleRate: 48_000,
                 audioChannels: 1,
-                orientation: .landscapeRight
+                orientation: savedOrientation
             )
         )
 
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        refreshDeviceHealth()
         wirePipelines()
+        observeSystemHealth()
         refreshNetworkInfo()
+        server.startNetworkMonitor()
     }
 
     public func onAppear() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
         refreshNetworkInfo()
+        refreshDeviceHealth()
+        server.startNetworkMonitor()
         startCapturePreviewIfNeeded()
         if !isServerRunning {
             startServer()
+        } else {
+            UIApplication.shared.isIdleTimerDisabled = true
         }
     }
 
@@ -109,8 +162,24 @@ public final class IcamViewModel: ObservableObject {
         restoreBrightnessIfNeeded()
     }
 
+    public func handleScenePhaseChange(_ phase: ScenePhase) {
+        if phase == .active {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            refreshNetworkInfo()
+            refreshDeviceHealth()
+            if isServerRunning {
+                UIApplication.shared.isIdleTimerDisabled = true
+            }
+        }
+    }
+
     public func refreshNetworkInfo() {
         wifiIPAddress = StreamServer.currentWiFiIPv4() ?? "Chưa có Wi-Fi"
+    }
+
+    public func refreshDeviceHealth() {
+        batteryPercent = Self.readBatteryPercent()
+        thermalState = ProcessInfo.processInfo.thermalState
     }
 
     public func toggleServer() {
@@ -136,6 +205,7 @@ public final class IcamViewModel: ObservableObject {
     }
 
     public func stopServer() {
+        stopPeriodicStatusUpdates()
         server.stop()
         encoder.stop()
         isServerRunning = false
@@ -147,6 +217,9 @@ public final class IcamViewModel: ObservableObject {
     public func selectLens(_ lens: CameraLens) {
         guard availableLenses.contains(lens) else { return }
         activeLens = lens
+        preferences.activeLens = lens
+        zoomFactor = 1.0
+        focusIndicator = nil
         syncHelloSnapshot()
         captureManager.switchLens(lens)
         encoder.requestKeyframe()
@@ -156,6 +229,8 @@ public final class IcamViewModel: ObservableObject {
     public func selectPreset(_ preset: VideoPreset) {
         activePreset = preset
         bitrateBps = preset.defaultBitrateBps
+        preferences.activePreset = preset
+        preferences.bitrateBps = bitrateBps
         syncHelloSnapshot()
         captureManager.setPreset(preset)
         if isServerRunning {
@@ -167,6 +242,7 @@ public final class IcamViewModel: ObservableObject {
     public func updateBitrate(mbps: Double) {
         let clamped = max(1.0, min(20.0, mbps))
         bitrateBps = Int((clamped * 1_000_000.0).rounded())
+        preferences.bitrateBps = bitrateBps
         syncHelloSnapshot()
         encoder.updateBitrate(bitrateBps)
         sendStatusUpdate()
@@ -178,6 +254,10 @@ public final class IcamViewModel: ObservableObject {
 
     public func setAudioEnabled(_ enabled: Bool) {
         audioEnabled = enabled
+        preferences.audioEnabled = enabled
+        if !enabled {
+            audioPeakLevel = 0.0
+        }
         syncHelloSnapshot()
         captureManager.setAudio(enabled: audioEnabled, mode: audioMode)
         sendStatusUpdate()
@@ -185,6 +265,7 @@ public final class IcamViewModel: ObservableObject {
 
     public func setAudioMode(_ mode: AudioMode) {
         audioMode = mode
+        preferences.audioMode = mode
         syncHelloSnapshot()
         captureManager.setAudio(enabled: audioEnabled, mode: audioMode)
         sendStatusUpdate()
@@ -192,6 +273,7 @@ public final class IcamViewModel: ObservableObject {
 
     public func setOrientation(_ orientation: StreamOrientation) {
         self.orientation = orientation
+        preferences.orientation = orientation
         syncHelloSnapshot()
         captureManager.setOrientation(orientation)
         if isServerRunning {
@@ -202,6 +284,7 @@ public final class IcamViewModel: ObservableObject {
 
     public func setMirrorFront(_ mirror: Bool) {
         mirrorFrontCamera = mirror
+        preferences.mirrorFrontCamera = mirror
         captureManager.setMirrorFront(mirror)
         sendStatusUpdate()
     }
@@ -210,6 +293,26 @@ public final class IcamViewModel: ObservableObject {
         focusExposureLocked = locked
         captureManager.setFocusExposureLocked(locked)
         sendStatusUpdate()
+    }
+
+    public func focusAndExpose(layerPoint: CGPoint, devicePoint: CGPoint) {
+        guard !dimScreenEnabled else { return }
+        focusFadeTask?.cancel()
+        focusIndicator = FocusIndicatorState(point: layerPoint)
+        captureManager.focusAndExpose(at: devicePoint)
+        focusFadeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            self?.focusIndicator = nil
+        }
+    }
+
+    public func setZoomFactor(_ factor: CGFloat) {
+        captureManager.setZoomFactor(factor)
+    }
+
+    public func resetZoom() {
+        captureManager.setZoomFactor(1.0)
     }
 
     public func toggleDimScreen() {
@@ -306,10 +409,38 @@ public final class IcamViewModel: ObservableObject {
             server.sendAudioChunk(pcmData, ptsUs: ptsUs)
         }
 
+        captureManager.onAudioLevel = { [weak self] level in
+            Task { @MainActor [weak self] in
+                guard let self, self.audioEnabled else { return }
+                self.audioPeakLevel = level
+            }
+        }
+
+        captureManager.onZoomFactorChange = { [weak self] factor in
+            Task { @MainActor [weak self] in
+                self?.zoomFactor = factor
+            }
+        }
+
+        captureManager.onFocusExposureLockChange = { [weak self] locked in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.focusExposureLocked != locked {
+                    self.focusExposureLocked = locked
+                    self.sendStatusUpdate()
+                }
+            }
+        }
+
         captureManager.onStatusChange = { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.captureStatus = status
+                if case .running = status {
+                    // Keep active audio level meter live.
+                } else {
+                    self.audioPeakLevel = 0.0
+                }
                 if case .failed(let message) = status {
                     self.lastErrorMessage = message
                 }
@@ -353,11 +484,21 @@ public final class IcamViewModel: ObservableObject {
                 self.connectionState = state
                 if case .connected = state {
                     self.refreshNetworkInfo()
+                    self.refreshDeviceHealth()
                     self.sendStatusUpdate()
+                    self.startPeriodicStatusUpdates()
+                } else {
+                    self.stopPeriodicStatusUpdates()
                 }
                 if case .failed(let message) = state {
                     self.lastErrorMessage = message
                 }
+            }
+        }
+
+        server.onNetworkIPChange = { [weak self] ip in
+            Task { @MainActor [weak self] in
+                self?.wifiIPAddress = ip ?? "Chưa có Wi-Fi"
             }
         }
 
@@ -392,7 +533,8 @@ public final class IcamViewModel: ObservableObject {
                 selectPreset(preset)
             }
             if let bitrate = payload.bitrateBps {
-                bitrateBps = max(500_000, min(20_000_000, bitrate))
+                bitrateBps = max(UserPreferences.minBitrateBps, min(UserPreferences.maxBitrateBps, bitrate))
+                preferences.bitrateBps = bitrateBps
                 syncHelloSnapshot()
                 encoder.updateBitrate(bitrateBps)
                 sendStatusUpdate()
@@ -402,6 +544,11 @@ public final class IcamViewModel: ObservableObject {
             let newMode = payload.mode ?? audioMode
             audioEnabled = newEnabled
             audioMode = newMode
+            preferences.audioEnabled = newEnabled
+            preferences.audioMode = newMode
+            if !newEnabled {
+                audioPeakLevel = 0.0
+            }
             syncHelloSnapshot()
             captureManager.setAudio(enabled: newEnabled, mode: newMode)
             sendStatusUpdate()
@@ -426,9 +573,62 @@ public final class IcamViewModel: ObservableObject {
             dimScreen: dimScreenEnabled,
             focusExposureLocked: focusExposureLocked,
             orientation: orientation,
-            droppedFrames: telemetry.droppedFrames
+            droppedFrames: telemetry.droppedFrames,
+            batteryPercent: batteryPercent,
+            thermalState: thermalStateName
         )
         server.sendControl(.status(status))
+    }
+
+    private func observeSystemHealth() {
+        NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshDeviceHealth()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.refreshDeviceHealth()
+                self.sendStatusUpdate()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func startPeriodicStatusUpdates() {
+        stopPeriodicStatusUpdates()
+        statusTimerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, let self, self.isConnected else { break }
+                self.refreshDeviceHealth()
+                self.sendStatusUpdate()
+            }
+        }
+    }
+
+    private func stopPeriodicStatusUpdates() {
+        statusTimerTask?.cancel()
+        statusTimerTask = nil
+    }
+
+    private static func readBatteryPercent() -> Int? {
+        let level = UIDevice.current.batteryLevel
+        guard level >= 0.0 && level <= 1.0 else { return nil }
+        return Int((level * 100.0).rounded())
+    }
+
+    private static func thermalStateName(for state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "nominal"
+        }
     }
 
     private func restoreBrightnessIfNeeded() {

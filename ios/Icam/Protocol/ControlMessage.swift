@@ -238,6 +238,8 @@ public struct StatusPayload: Codable, Equatable, Sendable {
     public var focusExposureLocked: Bool
     public var orientation: StreamOrientation
     public var droppedFrames: UInt64
+    public var batteryPercent: Int?
+    public var thermalState: String?
 
     enum CodingKeys: String, CodingKey {
         case activeLens = "active_lens"
@@ -250,6 +252,8 @@ public struct StatusPayload: Codable, Equatable, Sendable {
         case focusExposureLocked = "focus_exposure_locked"
         case orientation
         case droppedFrames = "dropped_frames"
+        case batteryPercent = "battery_percent"
+        case thermalState = "thermal_state"
     }
 
     public init(
@@ -262,7 +266,9 @@ public struct StatusPayload: Codable, Equatable, Sendable {
         dimScreen: Bool,
         focusExposureLocked: Bool,
         orientation: StreamOrientation,
-        droppedFrames: UInt64
+        droppedFrames: UInt64,
+        batteryPercent: Int? = nil,
+        thermalState: String? = nil
     ) {
         self.activeLens = activeLens
         self.preset = preset
@@ -274,6 +280,8 @@ public struct StatusPayload: Codable, Equatable, Sendable {
         self.focusExposureLocked = focusExposureLocked
         self.orientation = orientation
         self.droppedFrames = droppedFrames
+        self.batteryPercent = batteryPercent
+        self.thermalState = thermalState
     }
 }
 
