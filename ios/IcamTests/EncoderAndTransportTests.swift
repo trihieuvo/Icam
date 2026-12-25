@@ -27,5 +27,7 @@ final class EncoderAndTransportTests: XCTestCase {
         XCTAssertTrue(StreamServer.isBonjourOrLocalNetworkError(.posix(.EPERM)))
         XCTAssertTrue(StreamServer.isBonjourOrLocalNetworkError(.posix(.EACCES)))
         XCTAssertFalse(StreamServer.isBonjourOrLocalNetworkError(.posix(.EADDRINUSE)))
+        XCTAssertTrue(StreamServer.isAddressInUseError(.posix(.EADDRINUSE)))
+        XCTAssertFalse(StreamServer.isAddressInUseError(.dns(-65555)))
     }
 }
