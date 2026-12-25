@@ -37,16 +37,10 @@ public final class AudioPcmConverter: @unchecked Sendable {
             return nil
         }
 
-        if inputFormat != sourceFormat || converter == nil {
-            inputFormat = sourceFormat
-            converter = AVAudioConverter(from: sourceFormat, to: outputFormat)
-        }
-
-        guard let converter,
-              let inputBuffer = AVAudioPCMBuffer(
-                pcmFormat: sourceFormat,
-                frameCapacity: AVAudioFrameCount(frameCount)
-              ) else {
+        guard let inputBuffer = AVAudioPCMBuffer(
+            pcmFormat: sourceFormat,
+            frameCapacity: AVAudioFrameCount(frameCount)
+        ) else {
             return nil
         }
 
@@ -59,6 +53,27 @@ public final class AudioPcmConverter: @unchecked Sendable {
             into: inputBuffer.mutableAudioBufferList
         )
         guard copyStatus == noErr else {
+            return nil
+        }
+
+        // Fast path: already 48 kHz mono Int16 PCM — copy directly without AVAudioConverter priming delay.
+        if sourceFormat.sampleRate == Self.targetSampleRate,
+           sourceFormat.channelCount == Self.targetChannels,
+           sourceFormat.commonFormat == .pcmFormatInt16,
+           let int16ChannelData = inputBuffer.int16ChannelData {
+            return Self.encodeInt16SamplesToLittleEndianData(
+                pointer: int16ChannelData[0],
+                count: Int(inputBuffer.frameLength)
+            )
+        }
+
+        if inputFormat != sourceFormat || converter == nil {
+            inputFormat = sourceFormat
+            converter = AVAudioConverter(from: sourceFormat, to: outputFormat)
+            converter?.primeMethod = .none
+        }
+
+        guard let converter else {
             return nil
         }
 

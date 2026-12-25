@@ -58,6 +58,7 @@ public final class IcamViewModel: ObservableObject {
     @Published public var dimScreenEnabled: Bool = false
 
     @Published public var isServerRunning: Bool = false
+    @Published public var isBonjourActive: Bool = false
     @Published public var captureStatus: CaptureStatus = .idle
     @Published public var connectionState: ServerConnectionState = .stopped
     @Published public var wifiIPAddress: String = "—"
@@ -82,6 +83,7 @@ public final class IcamViewModel: ObservableObject {
     }
 
     public var port: UInt16 { server.port }
+    public var portText: String { String(server.port) }
     public var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     }
@@ -163,13 +165,21 @@ public final class IcamViewModel: ObservableObject {
     }
 
     public func handleScenePhaseChange(_ phase: ScenePhase) {
-        if phase == .active {
+        switch phase {
+        case .active:
             UIDevice.current.isBatteryMonitoringEnabled = true
             refreshNetworkInfo()
             refreshDeviceHealth()
             if isServerRunning {
                 UIApplication.shared.isIdleTimerDisabled = true
+                configureEncoderForCurrentPreset()
+                encoder.requestKeyframe()
             }
+        case .background:
+            // Avoid calling hardware VideoToolbox while backgrounded (causes OSStatus -12903/-12912).
+            encoder.stop()
+        default:
+            break
         }
     }
 
@@ -482,17 +492,30 @@ public final class IcamViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.connectionState = state
-                if case .connected = state {
+                switch state {
+                case .connected:
+                    self.lastErrorMessage = nil
                     self.refreshNetworkInfo()
                     self.refreshDeviceHealth()
                     self.sendStatusUpdate()
                     self.startPeriodicStatusUpdates()
-                } else {
+                case .waiting:
+                    if let message = self.lastErrorMessage, message.hasPrefix("Lỗi server TCP:") {
+                        self.lastErrorMessage = nil
+                    }
+                    self.stopPeriodicStatusUpdates()
+                case .failed(let message):
+                    self.lastErrorMessage = message
+                    self.stopPeriodicStatusUpdates()
+                case .stopped:
                     self.stopPeriodicStatusUpdates()
                 }
-                if case .failed(let message) = state {
-                    self.lastErrorMessage = message
-                }
+            }
+        }
+
+        server.onBonjourStateChange = { [weak self] active in
+            Task { @MainActor [weak self] in
+                self?.isBonjourActive = active
             }
         }
 
