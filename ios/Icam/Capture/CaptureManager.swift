@@ -43,6 +43,8 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
     private var focusExposureLocked: Bool = false
     private var currentZoomFactor: CGFloat = 1.0
     private var lastAudioLevelReportTime: CFAbsoluteTime = 0
+    private var audioRouteObserver: NSObjectProtocol?
+    private var audioInterruptionObserver: NSObjectProtocol?
 
     public var onVideoFrame: VideoFrameHandler?
     public var onAudioChunk: AudioChunkHandler?
@@ -54,6 +56,16 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
 
     public override init() {
         super.init()
+        observeAudioSessionNotifications()
+    }
+
+    deinit {
+        if let observer = audioRouteObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = audioInterruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     public static func discoverAvailableLenses() -> [CameraLens] {
@@ -140,6 +152,9 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
             self.session.commitConfiguration()
             self.applyZoomFactorLocked(1.0, forceNotify: true)
             self.applyFocusExposureLockLocked()
+            if self.activeAudioEnabled {
+                self.configureAudioSession(mode: self.activeAudioMode)
+            }
         }
     }
 
@@ -158,6 +173,18 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
     }
 
     public func setAudio(enabled: Bool, mode: AudioMode) {
+        if enabled {
+            Task { [weak self] in
+                _ = await Self.requestMicrophonePermission()
+                guard let self else { return }
+                self.applyAudioSettings(enabled: enabled, mode: mode)
+            }
+        } else {
+            applyAudioSettings(enabled: false, mode: mode)
+        }
+    }
+
+    private func applyAudioSettings(enabled: Bool, mode: AudioMode) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             let modeChanged = self.activeAudioMode != mode
@@ -476,22 +503,89 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
         }
     }
 
+    private func observeAudioSessionNotifications() {
+        let center = NotificationCenter.default
+        audioRouteObserver = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            guard let self else { return }
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+            // Ignore our own category/data-source updates to avoid re-entrancy loops.
+            switch reason {
+            case .newDeviceAvailable, .oldDeviceUnavailable, .override, .wakeFromSleep, .noSuitableRouteForCategory:
+                self.sessionQueue.async { [weak self] in
+                    guard let self, self.isSessionConfigured, self.activeAudioEnabled else { return }
+                    self.configureAudioSession(mode: self.activeAudioMode)
+                }
+            default:
+                break
+            }
+        }
+        audioInterruptionObserver = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            guard let self else { return }
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            if rawType == AVAudioSession.InterruptionType.ended.rawValue {
+                self.sessionQueue.async { [weak self] in
+                    guard let self, self.isSessionConfigured, self.activeAudioEnabled else { return }
+                    self.configureAudioSession(mode: self.activeAudioMode)
+                }
+            }
+        }
+    }
+
     private func configureAudioSession(mode: AudioMode) {
         let audioSession = AVAudioSession.sharedInstance()
-        let sessionMode: AVAudioSession.Mode = (mode == .voiceChat) ? .voiceChat : .measurement
-        #if compiler(>=6.2)
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
-        #else
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
-        #endif
+        // `.videoRecording` preserves full 48kHz bandwidth with proper camera preamp gain
+        // and beamforming (unlike `.measurement`, which drops mic gain by ~20 dB and forces
+        // the bottom mic right next to the USB cable).
+        let sessionMode: AVAudioSession.Mode = (mode == .voiceChat) ? .voiceChat : .videoRecording
+        // Omit Bluetooth HFP so paired earbuds cannot hijack the iPhone's built-in mic to 8/16 kHz.
+        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .mixWithOthers]
 
         do {
             try audioSession.setCategory(.playAndRecord, mode: sessionMode, options: options)
             try audioSession.setPreferredSampleRate(AudioPcmConverter.targetSampleRate)
             try audioSession.setPreferredIOBufferDuration(0.01) // 10ms low-latency buffer
             try audioSession.setActive(true)
+            selectPreferredBuiltInMic(on: audioSession)
         } catch {
             // Continue silently if audio hardware is unavailable.
+        }
+    }
+
+    private func selectPreferredBuiltInMic(on audioSession: AVAudioSession) {
+        // Explicitly pin to the iPhone's built-in microphone so USB-C accessories/hosts
+        // cannot steal or degrade the capture route.
+        if let builtInMic = audioSession.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? audioSession.setPreferredInput(builtInMic)
+
+            let targetOrientation: AVAudioSession.Orientation = (activeLens == .front) ? .front : .back
+            if let dataSources = builtInMic.dataSources, !dataSources.isEmpty {
+                let preferredSource = dataSources.first(where: { $0.orientation == targetOrientation })
+                    ?? dataSources.first(where: { $0.orientation == .front })
+                    ?? dataSources.first
+                if let source = preferredSource {
+                    if let patterns = source.supportedPolarPatterns {
+                        if patterns.contains(.cardioid) {
+                            try? source.setPreferredPolarPattern(.cardioid)
+                        } else if patterns.contains(.subcardioid) {
+                            try? source.setPreferredPolarPattern(.subcardioid)
+                        }
+                    }
+                    try? builtInMic.setPreferredDataSource(source)
+                }
+            }
+        }
+
+        if audioSession.isInputGainSettable {
+            try? audioSession.setInputGain(1.0)
         }
     }
 
