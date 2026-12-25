@@ -1,0 +1,20 @@
+# Rust
+/pc/target/
+**/*.rs.bk
+
+# Xcode / Swift / iOS
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+ios/build/
+ios/DerivedData/
+ios/.build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+.DS_Store
+
+# Dist & temp
+dist/
+*.log
+*.tmp
+.env
