@@ -45,10 +45,16 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
     private var lastAudioLevelReportTime: CFAbsoluteTime = 0
     private var audioRouteObserver: NSObjectProtocol?
     private var audioInterruptionObserver: NSObjectProtocol?
+    private var runtimeErrorObserver: NSObjectProtocol?
+    private var autoGain = AudioAutoGain() // audioQueue only
+    private var audioWatchdog: DispatchSourceTimer? // sessionQueue only
+    private var lastAudioSampleUptime: TimeInterval = 0 // guarded by clockLock
+    private static let audioStallSeconds: TimeInterval = 3
 
     public var onVideoFrame: VideoFrameHandler?
     public var onAudioChunk: AudioChunkHandler?
     public var onAudioLevel: (@Sendable (Float) -> Void)?
+    public var onAudioError: (@Sendable (String) -> Void)?
     public var onZoomFactorChange: (@Sendable (CGFloat) -> Void)?
     public var onFocusExposureLockChange: (@Sendable (Bool) -> Void)?
     public var onStatusChange: (@Sendable (CaptureStatus) -> Void)?
@@ -57,6 +63,7 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
     public override init() {
         super.init()
         observeAudioSessionNotifications()
+        observeSessionRuntimeErrors()
     }
 
     deinit {
@@ -66,6 +73,10 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
         if let observer = audioInterruptionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = runtimeErrorObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        audioWatchdog?.cancel()
     }
 
     public static func discoverAvailableLenses() -> [CameraLens] {
@@ -115,7 +126,7 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
             }
 
             if audioEnabled {
-                _ = await Self.requestMicrophonePermission()
+                await self.ensureMicrophonePermission()
             }
 
             self.sessionQueue.async { [weak self] in
@@ -130,7 +141,8 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
             if self.session.isRunning {
                 self.session.stopRunning()
             }
-            self.audioConverter.reset()
+            self.stopAudioWatchdogLocked()
+            self.resetAudioProcessing()
             self.resetBaseClock()
             self.onStatusChange?(.idle)
         }
@@ -175,8 +187,8 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
     public func setAudio(enabled: Bool, mode: AudioMode) {
         if enabled {
             Task { [weak self] in
-                _ = await Self.requestMicrophonePermission()
                 guard let self else { return }
+                await self.ensureMicrophonePermission()
                 self.applyAudioSettings(enabled: enabled, mode: mode)
             }
         } else {
@@ -202,8 +214,10 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
                 self.session.beginConfiguration()
                 self.configureAudioInputOutputLocked(enabled: enabled)
                 self.session.commitConfiguration()
-                if !enabled {
-                    self.audioConverter.reset()
+                if enabled {
+                    self.markAudioSample()
+                } else {
+                    self.resetAudioProcessing()
                 }
             }
         }
@@ -337,6 +351,7 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
         if !session.isRunning {
             session.startRunning()
         }
+        startAudioWatchdogLocked()
         onStatusChange?(.running)
     }
 
@@ -540,6 +555,86 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
         }
     }
 
+    private func ensureMicrophonePermission() async {
+        if await !Self.requestMicrophonePermission() {
+            onAudioError?("Chưa được cấp quyền Micro. Bật trong Cài đặt > Icam.")
+        }
+    }
+
+    private func resetAudioProcessing() {
+        audioQueue.async { [weak self] in
+            self?.audioConverter.reset()
+            self?.autoGain.reset()
+        }
+    }
+
+    private func markAudioSample() {
+        clockLock.lock()
+        lastAudioSampleUptime = ProcessInfo.processInfo.systemUptime
+        clockLock.unlock()
+    }
+
+    private func secondsSinceAudioSample() -> TimeInterval {
+        clockLock.lock()
+        defer { clockLock.unlock() }
+        return ProcessInfo.processInfo.systemUptime - lastAudioSampleUptime
+    }
+
+    /// The mic can stop delivering buffers without any notification; rebuild it when that happens.
+    private func startAudioWatchdogLocked() {
+        stopAudioWatchdogLocked()
+        markAudioSample()
+        let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            guard let self,
+                  self.activeAudioEnabled,
+                  self.session.isRunning,
+                  !self.session.isInterrupted,
+                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+                  self.secondsSinceAudioSample() > Self.audioStallSeconds else { return }
+            self.restartAudioLocked()
+        }
+        timer.resume()
+        audioWatchdog = timer
+    }
+
+    private func stopAudioWatchdogLocked() {
+        audioWatchdog?.cancel()
+        audioWatchdog = nil
+    }
+
+    private func restartAudioLocked() {
+        markAudioSample() // wait a full period before trying again
+        session.beginConfiguration()
+        configureAudioInputOutputLocked(enabled: false)
+        session.commitConfiguration()
+        resetAudioProcessing()
+        configureAudioSession(mode: activeAudioMode)
+        session.beginConfiguration()
+        configureAudioInputOutputLocked(enabled: true)
+        session.commitConfiguration()
+    }
+
+    private func observeSessionRuntimeErrors() {
+        runtimeErrorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async { [weak self] in
+                guard let self, self.isSessionConfigured, self.audioWatchdog != nil else { return }
+                if self.activeAudioEnabled {
+                    self.configureAudioSession(mode: self.activeAudioMode)
+                }
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
+            }
+        }
+    }
+
     private func configureAudioSession(mode: AudioMode) {
         let audioSession = AVAudioSession.sharedInstance()
         // `.videoRecording` preserves full 48kHz bandwidth with proper camera preamp gain
@@ -556,7 +651,7 @@ public final class CaptureManager: NSObject, @unchecked Sendable {
             try audioSession.setActive(true)
             selectPreferredBuiltInMic(on: audioSession)
         } catch {
-            // Continue silently if audio hardware is unavailable.
+            onAudioError?("Không mở được micro: \(error.localizedDescription)")
         }
     }
 
@@ -684,7 +779,9 @@ extension CaptureManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
         if output === videoOutput {
             onVideoFrame?(sampleBuffer, ptsUs)
         } else if output === audioOutput {
-            if let pcmData = audioConverter.convert(sampleBuffer: sampleBuffer), !pcmData.isEmpty {
+            if let converted = audioConverter.convert(sampleBuffer: sampleBuffer), !converted.isEmpty {
+                markAudioSample()
+                let pcmData = autoGain.process(converted)
                 onAudioChunk?(pcmData, ptsUs)
                 if let onAudioLevel {
                     let now = CFAbsoluteTimeGetCurrent()

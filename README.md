@@ -9,7 +9,7 @@
 - Giao diện native **Liquid Glass** (iOS 26/27+: `GlassEffectContainer`, `.glassEffect(...)`, `.buttonStyle(.glass)` / `.glassProminent`) kèm fallback `.ultraThinMaterial` sắc nét trên iOS 17–18.
 - Quay camera toàn màn hình (`AVCaptureVideoPreviewLayer`), hỗ trợ đổi ống kính linh hoạt (`0.5x`, `1x`, `2x/3x`, `Front` — tự động ẩn ống kính máy không có).
 - Nén phần cứng **H.264** độ trễ thấp bằng `VTCompressionSession` (Annex-B, `RealTime=true`, `AllowFrameReordering=false`, tự chèn SPS/PPS trước IDR, hỗ trợ đổi bitrate và yêu cầu keyframe từ xa).
-- Thu âm **RAW PCM 48 kHz mono S16LE** (hoặc chế độ lọc ồn `.voiceChat`), đồng bộ `CMClock` PTS micro-giây chung với video.
+- Thu âm **RAW PCM 48 kHz mono S16LE** (hoặc chế độ lọc ồn `.voiceChat`), đồng bộ `CMClock` PTS micro-giây chung với video. Tự khuếch đại giọng nhỏ (tối đa 12 lần) và tự dựng lại micro nếu ngừng nhận tiếng quá 3 giây.
 - Truyền dữ liệu qua TCP cổng `54321` (`TCP_NODELAY`), phát quảng bá Bonjour `_icam._tcp` — dùng chung cho cả **Wi-Fi LAN** và cáp **USB (`usbmuxd`)**.
 - Chế độ tối màn hình (**Dim/Blackout**) tiết kiệm pin và giảm nóng máy khi stream dài (chạm 2 lần để thoát).
 - Giữ màn hình không tự tắt khi đang stream (`isIdleTimerDisabled = true`).
