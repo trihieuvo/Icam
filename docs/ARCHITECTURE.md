@@ -27,7 +27,7 @@ Tài liệu này mô tả kiến trúc tổng thể giữa ứng dụng iOS (`tr
 | Server phía PC (`trihieuvo/Icam-server`) | **Rust** | Tách repo độc lập, gọn nhẹ, ít RAM, biên dịch một file thực thi duy nhất, dễ mở rộng sang Windows |
 | Giao thức truyền | **Custom framing 24-byte trên TCP cổng `54321` + Bonjour `_icam._tcp`** | Chạy thống nhất trên cả cáp USB (`usbmuxd` nối thẳng TCP tới cổng `54321`) và Wi-Fi LAN, dễ kiểm soát độ trễ |
 | Định dạng video | **H.264 Annex-B (`VTCompressionSession`)** | Độ trễ thấp (`RealTime=true`, `AllowFrameReordering=false`), chèn SPS/PPS trước IDR |
-| Định dạng âm thanh | **Raw PCM 48 kHz mono S16LE (`PcmS16Le`)** | Cực nhẹ CPU, độ trễ gần như 0 ms, có tuỳ chọn `.measurement` (RAW) hoặc `.voiceChat` (lọc ồn) |
+| Định dạng âm thanh | **Raw PCM 48 kHz mono S16LE (`PcmS16Le`)** | Cực nhẹ CPU, độ trễ gần như 0 ms, có tuỳ chọn `raw` (`.videoRecording`) hoặc `voice_chat` (`.voiceChat`), cả hai đều qua `AudioAutoGain` |
 | Xuất video / audio trên Linux | **`v4l2loopback` + PipeWire Virtual Source** | Triển khai bên repo `trihieuvo/Icam-server` |
 
 ## 3. Phân lớp trong ứng dụng iOS

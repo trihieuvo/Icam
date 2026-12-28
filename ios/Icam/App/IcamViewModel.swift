@@ -426,6 +426,12 @@ public final class IcamViewModel: ObservableObject {
             }
         }
 
+        captureManager.onAudioError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                self?.lastErrorMessage = message
+            }
+        }
+
         captureManager.onZoomFactorChange = { [weak self] factor in
             Task { @MainActor [weak self] in
                 self?.zoomFactor = factor
